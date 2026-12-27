@@ -13,6 +13,29 @@ gh auth status
 
 下文命令里的 `yuanyi-wang/ProxySwitch` 是本仓库地址。
 
+## 一键应用（推荐）
+
+仓库内提供了 `scripts/setup-github-security.ps1`，登录 `gh` 后可一次性应用
+第 1–7 项中能通过 API 设置的项（Dependabot、私密漏洞报告、Secret scanning、
+关闭 CodeQL 默认设置、Actions 默认只读权限），并可选创建分支规则集：
+
+```powershell
+gh auth login
+
+# 只看将要执行的操作
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-github-security.ps1 -DryRun
+
+# 应用设置（不创建分支规则）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-github-security.ps1
+
+# 同时创建 protect-main 规则集；等工作流至少成功运行一次后再加必需检查
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-github-security.ps1 -ApplyRuleset
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-github-security.ps1 -ApplyRuleset -RequireChecks
+```
+
+脚本是幂等的，重复执行只会重新应用相同设置；单步失败不会中断其余步骤，
+请查看输出中的 `FAILED` 行。下面的手工步骤保留作为对照与排错参考。
+
 ---
 
 ## 1. 开启依赖告警与安全更新
@@ -183,4 +206,3 @@ cargo deny check
 - 每月：复核 Ruleset 与 Actions 白名单、检查是否有过期的 `deny.toml`
   忽略项（`ignore` 必须带原因和到期日）。
 - 每次发版：确认签名、时间戳、哈希与 Release 说明一致。
-

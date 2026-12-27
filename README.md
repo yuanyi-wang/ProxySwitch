@@ -34,6 +34,16 @@
 
 > 截图为隔离测试数据下的真实窗口渲染（测试环境位于低完整性沙箱，因此截图里显示“未连接 Wi‑Fi”）。
 
+## 安全
+
+- 漏洞报告方式、支持范围与安全设计说明见 [SECURITY.md](SECURITY.md)。
+- 仓库已配置 CodeQL、Dependency Review、`cargo-deny` 依赖审计、OSSF
+  Scorecard 与 Dependabot（见 `.github/workflows/`、`.github/dependabot.yml`、
+  `deny.toml`）。
+- 需要手动开启的 GitHub 仓库设置（Secret scanning、私密漏洞报告、分支规则等）
+  见 [docs/github-security.md](docs/github-security.md)。
+- 发布文件的签名验证方式见下文“数字签名”。
+
 ## 运行要求
 
 - Windows 10 / 11，64 位（`x86_64-pc-windows-msvc`）

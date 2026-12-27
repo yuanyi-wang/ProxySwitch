@@ -1,0 +1,48 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+#
+# Run locally with:
+#   cargo install cargo-deny --locked
+#   cargo deny check
+#
+# CI runs this on every Cargo change and daily via
+# .github/workflows/security-audit.yml.
+
+[advisories]
+# Fail on any RustSec vulnerability advisory. Ignoring one requires an entry in
+# `ignore` with a reason and an expiry date.
+yanked = "deny"
+# Unmaintained/unsound advisories are errors for direct dependencies only, so
+# transitive noise does not block unrelated work.
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = []
+
+[licenses]
+# Permissive licenses only. Adding a license here is a policy decision: review
+# the crate's obligations (attribution, source disclosure) before extending it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Catching duplicate major versions early keeps the dependency graph auditable.
+multiple-versions = "warn"
+wildcards = "deny"
+deny = []
+
+[sources]
+# Everything must come from crates.io; git, path, and alternative registries
+# are not used and would bypass advisory scanning.
+unknown-registry = "deny"
+unknown-git = "deny"
+

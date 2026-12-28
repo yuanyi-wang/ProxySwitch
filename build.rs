@@ -21,8 +21,8 @@ fn main() {
     );
     res.set("OriginalFilename", "proxyswitch.exe");
     res.set("InternalName", "proxyswitch");
-    res.set("FileVersion", "0.2.0.0");
-    res.set("ProductVersion", "0.2.0");
+    res.set("FileVersion", "0.2.1.0");
+    res.set("ProductVersion", "0.2.1");
     if let Err(err) = res.compile() {
         // Resource embedding is a packaging nicety. Keep the build usable on machines
         // without rc.exe / Windows SDK tools by failing only when explicitly required.

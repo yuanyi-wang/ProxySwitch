@@ -191,6 +191,18 @@ impl Drop for WlanHandle {
     }
 }
 
+struct WlanMemory(*const c_void);
+
+impl Drop for WlanMemory {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WlanFreeMemory(self.0);
+            }
+        }
+    }
+}
+
 /// Query the SSID of the connected wireless interface.
 ///
 /// * `Ok(Some(ssid))` — connected
@@ -210,6 +222,7 @@ pub fn wlan_api_current_ssid() -> Result<Option<String>, u32> {
         let mut list_ptr: *mut windows_sys::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_INFO_LIST =
             std::ptr::null_mut();
         let err = WlanEnumInterfaces(handle, std::ptr::null(), &mut list_ptr);
+        let _list_memory = WlanMemory(list_ptr.cast());
         if err != 0 {
             return Err(err);
         }
@@ -218,8 +231,9 @@ pub fn wlan_api_current_ssid() -> Result<Option<String>, u32> {
         }
 
         let mut result: Result<Option<String>, u32> = Ok(None);
-        let count = (*list_ptr).dwNumberOfItems;
-        let infos = std::ptr::addr_of!((*list_ptr).InterfaceInfo) as *const WLAN_INTERFACE_INFO;
+        let list = &*list_ptr;
+        let count = list.dwNumberOfItems;
+        let infos = std::ptr::addr_of!(list.InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
         let mut saw_connected = false;
 
         for i in 0..count as usize {
@@ -241,6 +255,7 @@ pub fn wlan_api_current_ssid() -> Result<Option<String>, u32> {
                 &mut data,
                 &mut opcode_value_type,
             );
+            let _data_memory = WlanMemory(data.cast());
             if err != 0 {
                 // Typically ERROR_ACCESS_DENIED when location access is off.
                 result = Err(err);
@@ -248,6 +263,11 @@ pub fn wlan_api_current_ssid() -> Result<Option<String>, u32> {
             }
             if data.is_null() {
                 continue;
+            }
+
+            if (data_size as usize) < std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                result = Err(windows_sys::Win32::Foundation::ERROR_INVALID_DATA);
+                break;
             }
 
             let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
@@ -269,14 +289,12 @@ pub fn wlan_api_current_ssid() -> Result<Option<String>, u32> {
                     if name.is_empty() { None } else { Some(name) }
                 }
             };
-            WlanFreeMemory(data);
             if ssid.is_some() {
                 result = Ok(ssid);
                 break;
             }
         }
 
-        WlanFreeMemory(list_ptr as *const c_void);
         // No connected interface at all is an authoritative "not on Wi-Fi".
         if !saw_connected { Ok(None) } else { result }
     }

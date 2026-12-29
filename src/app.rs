@@ -1,7 +1,7 @@
 //! Application orchestration: tray icon, message loop, Wi-Fi reconciliation
 //! and the bridge between the configuration model and the native UI.
 
-use crate::config::{AppConfig, CONFIG_VERSION, validate_config};
+use crate::config::{AppConfig, CONFIG_VERSION, ProxyProtocol, validate_config};
 use crate::i18n::{Language, fill, os_error_detail};
 use crate::proxy::ProxyController;
 use crate::store::{Paths, append_log, load_config, save_config};
@@ -14,11 +14,16 @@ use std::ptr;
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -60,6 +65,10 @@ const IDM_TOGGLE: usize = 1001;
 const IDM_AUTO: usize = 1002;
 const IDM_SETTINGS: usize = 1003;
 const IDM_EXIT: usize = 1004;
+const IDM_COPY_POWERSHELL_PROXY: usize = 1005;
+const IDM_COPY_POWERSHELL_PROXY_CLEAR: usize = 1006;
+const IDM_COPY_CMD_PROXY: usize = 1007;
+const IDM_COPY_CMD_PROXY_CLEAR: usize = 1008;
 const IDM_STATUS: usize = 1010;
 const IDM_WIFI: usize = 1011;
 
@@ -156,6 +165,119 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn escape_menu(text: &str) -> String {
     text.replace('&', "&&")
+}
+
+fn proxy_env_values(profile: &crate::config::ProxyProfile) -> (String, String, String, String) {
+    let endpoint = profile.endpoint();
+    let no_proxy = profile
+        .bypass
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    match profile.protocol {
+        ProxyProtocol::Socks5 => (
+            format!("socks5://{endpoint}"),
+            format!("socks5://{endpoint}"),
+            format!("socks5://{endpoint}"),
+            no_proxy,
+        ),
+        ProxyProtocol::Https => (
+            format!("http://{endpoint}"),
+            format!("https://{endpoint}"),
+            format!("http://{endpoint}"),
+            no_proxy,
+        ),
+        ProxyProtocol::Http | ProxyProtocol::HttpHttps => (
+            format!("http://{endpoint}"),
+            format!("http://{endpoint}"),
+            format!("http://{endpoint}"),
+            no_proxy,
+        ),
+    }
+}
+
+fn powershell_proxy_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn powershell_proxy_commands(profile: &crate::config::ProxyProfile) -> String {
+    let (http_proxy, https_proxy, all_proxy, no_proxy) = proxy_env_values(profile);
+    format!(
+        "$env:HTTP_PROXY = {}; $env:HTTPS_PROXY = {}; $env:ALL_PROXY = {}; $env:NO_PROXY = {}",
+        powershell_proxy_quote(&http_proxy),
+        powershell_proxy_quote(&https_proxy),
+        powershell_proxy_quote(&all_proxy),
+        powershell_proxy_quote(&no_proxy),
+    )
+}
+
+fn powershell_proxy_clear_commands() -> String {
+    [
+        "Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue",
+        "Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue",
+        "Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue",
+        "Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue",
+    ]
+    .join("; ")
+}
+
+fn cmd_proxy_commands(profile: &crate::config::ProxyProfile) -> String {
+    let (http_proxy, https_proxy, all_proxy, no_proxy) = proxy_env_values(profile);
+    [
+        format!("set \"HTTP_PROXY={http_proxy}\""),
+        format!("set \"HTTPS_PROXY={https_proxy}\""),
+        format!("set \"ALL_PROXY={all_proxy}\""),
+        format!("set \"NO_PROXY={no_proxy}\""),
+    ]
+    .join(" && ")
+}
+
+fn cmd_proxy_clear_commands() -> String {
+    [
+        "set \"HTTP_PROXY=\"",
+        "set \"HTTPS_PROXY=\"",
+        "set \"ALL_PROXY=\"",
+        "set \"NO_PROXY=\"",
+    ]
+    .join(" && ")
+}
+
+fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let mut wide = text.encode_utf16().collect::<Vec<_>>();
+    wide.push(0);
+    let bytes = wide.len().checked_mul(size_of::<u16>());
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    unsafe {
+        let handle = GlobalAlloc(GHND, bytes);
+        if handle.is_null() {
+            return false;
+        }
+        let locked = GlobalLock(handle);
+        if locked.is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+        ptr::copy_nonoverlapping(wide.as_ptr(), locked.cast::<u16>(), wide.len());
+        GlobalUnlock(handle);
+        if OpenClipboard(hwnd) == 0 {
+            GlobalFree(handle);
+            return false;
+        }
+        let result = if EmptyClipboard() == 0 {
+            false
+        } else {
+            SetClipboardData(CF_UNICODETEXT as u32, handle).is_null() == false
+        };
+        CloseClipboard();
+        if !result {
+            GlobalFree(handle);
+        }
+        result
+    }
 }
 
 fn tooltip_text(config: &AppConfig, wifi: &WifiInfo) -> String {
@@ -850,6 +972,32 @@ impl App {
         unsafe {
             SetMenuDefaultItem(menu, IDM_TOGGLE as u32, 0);
         }
+        let profile = self
+            .config
+            .resolve(self.wifi.ssid.as_deref())
+            .map(|resolved| resolved.profile);
+        let copy_proxy_flags = if profile.is_some() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_DISABLED | MF_GRAYED
+        };
+        add(
+            copy_proxy_flags,
+            IDM_COPY_POWERSHELL_PROXY,
+            s.menu_copy_powershell_proxy,
+        );
+        add(
+            MF_STRING,
+            IDM_COPY_POWERSHELL_PROXY_CLEAR,
+            s.menu_copy_powershell_proxy_clear,
+        );
+        add(copy_proxy_flags, IDM_COPY_CMD_PROXY, s.menu_copy_cmd_proxy);
+        add(
+            MF_STRING,
+            IDM_COPY_CMD_PROXY_CLEAR,
+            s.menu_copy_cmd_proxy_clear,
+        );
+        add(MF_SEPARATOR, 0, "");
         add(
             MF_STRING | MF_DISABLED | MF_GRAYED,
             IDM_STATUS,
@@ -903,8 +1051,52 @@ impl App {
             IDM_AUTO => self.user_toggle_auto(),
             IDM_SETTINGS => self.open_settings(),
             IDM_EXIT => self.request_exit(),
+            IDM_COPY_POWERSHELL_PROXY => self.copy_powershell_proxy(),
+            IDM_COPY_POWERSHELL_PROXY_CLEAR => self.copy_powershell_proxy_clear(),
+            IDM_COPY_CMD_PROXY => self.copy_cmd_proxy(),
+            IDM_COPY_CMD_PROXY_CLEAR => self.copy_cmd_proxy_clear(),
             _ => {}
         }
+    }
+
+    fn copy_proxy_command(&mut self, command: String) {
+        let s = self.config.language.strings();
+        if copy_text_to_clipboard(self.tray_hwnd, &command) {
+            self.tray_notify(s.dialog_title, s.notice_proxy_env_copied, false);
+        } else {
+            self.log("copy proxy environment commands to clipboard failed");
+            self.show_error_dialog(s.dialog_title, s.error_proxy_env_copy);
+        }
+    }
+
+    fn copy_powershell_proxy(&mut self) {
+        let profile = self
+            .config
+            .resolve(self.wifi.ssid.as_deref())
+            .map(|resolved| resolved.profile);
+        if let Some(profile) = profile {
+            let command = powershell_proxy_commands(profile);
+            self.copy_proxy_command(command);
+        }
+    }
+
+    fn copy_powershell_proxy_clear(&mut self) {
+        self.copy_proxy_command(powershell_proxy_clear_commands());
+    }
+
+    fn copy_cmd_proxy(&mut self) {
+        let profile = self
+            .config
+            .resolve(self.wifi.ssid.as_deref())
+            .map(|resolved| resolved.profile);
+        if let Some(profile) = profile {
+            let command = cmd_proxy_commands(profile);
+            self.copy_proxy_command(command);
+        }
+    }
+
+    fn copy_cmd_proxy_clear(&mut self) {
+        self.copy_proxy_command(cmd_proxy_clear_commands());
     }
 
     fn user_toggle_proxy(&mut self) {
@@ -1194,6 +1386,41 @@ pub fn show_version_message() {
 }
 
 /// Application entry point. Returns only after the tray loop exits.
+#[cfg(test)]
+mod proxy_environment_tests {
+    use super::*;
+
+    fn profile(protocol: ProxyProtocol) -> crate::config::ProxyProfile {
+        crate::config::ProxyProfile {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            protocol,
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+            bypass: "localhost;127.*;<local>".to_string(),
+        }
+    }
+
+    #[test]
+    fn powershell_commands_include_proxy_variables() {
+        let command = powershell_proxy_commands(&profile(ProxyProtocol::HttpHttps));
+        assert!(command.contains("$env:HTTP_PROXY"));
+        assert!(command.contains("$env:HTTPS_PROXY"));
+        assert!(command.contains("$env:ALL_PROXY"));
+        assert!(command.contains("$env:NO_PROXY"));
+        assert!(command.contains("localhost,127.*,<local>"));
+    }
+
+    #[test]
+    fn cmd_commands_include_set_and_clear_forms() {
+        let command = cmd_proxy_commands(&profile(ProxyProtocol::Socks5));
+        assert!(command.contains("set \"HTTP_PROXY=socks5://127.0.0.1:7890\""));
+        assert!(command.contains("set \"NO_PROXY=localhost,127.*,<local>\""));
+        assert!(cmd_proxy_clear_commands().contains("set \"HTTP_PROXY=\""));
+        assert!(powershell_proxy_clear_commands().contains("Remove-Item Env:NO_PROXY"));
+    }
+}
+
 pub fn run() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments
